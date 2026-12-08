@@ -1,8 +1,8 @@
 {
- "updated_at": "2026-12-08T14:31:57+09:00",
- "mode": "full",
- "universe": 3522,
- "price_date": "2026-12-07",
- "price_note": "",
- "passed": 163
+ "updated_at": "2026-12-08T22:38:21+09:00",
+ "mode": "intraday",
+ "universe": 3514,
+ "price_date": "2026-12-08",
+ "price_note": " ＋ 22:38時点の遅延株価で更新",
+ "passed": 162
 }
