@@ -8,7 +8,7 @@
   {
     "rows": [["2018-01", 数量(個), 金額(千円)], ...],   # 年月の昇順
     "latest_month": "2026-11",
-    "fetched_at": "2026-12-26T09:17:00+09:00",
+    "fetched_at": "2027-01-03T09:17:00+09:00",
     "sources": [...],
     "ok": true
   }
@@ -16,6 +16,10 @@
 取得に失敗しても、すでにファイルがある場合は中身を保持したまま
 ok=false, error=理由 だけを書き換えて正常終了する（ページが古いデータを
 表示し続けられるようにするため）。ファイルが無い場合だけ異常終了する。
+
+注意: 検索サーバーは、まだ1か月分も公表されていない年を終了年に指定すると
+HTTP 500 を返す（例: 2027年1月初旬に終了年 2027 を指定）。そのため終了年は
+今年で試し、だめなら去年にする。
 
 外部ライブラリは使わない（標準ライブラリのみ）。
 """
@@ -36,7 +40,8 @@ HS_CODE = "854232921"          # 8542.32-921 フラッシュメモリー
 START_YEAR = 2018
 OUT_PATH = os.path.join("data", "memory_export.json")
 JST = timezone(timedelta(hours=9))
-UA = "Mozilla/5.0 (compatible; memory-export/1.0; +https://github.com/kaneda30000000/stock-screener)"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 SOURCES = [
     {
@@ -44,6 +49,13 @@ SOURCES = [
         "url": "https://www.customs.go.jp/toukei/srch/index.htm?M=77&P=0",
     }
 ]
+
+
+class ServerRejected(Exception):
+    """検索サーバーがエラー応答を返した（条件が不正など）。"""
+    def __init__(self, status, msg=""):
+        super().__init__("HTTP %s %s" % (status, msg))
+        self.status = status
 
 
 def now_jst():
@@ -89,7 +101,7 @@ def base_fields(start_year, end_year, hs_code):
     f += [
         ("CW_MEISAICNT", "36"),        # 1ページの件数
         ("CW_RTNCODE", ""),
-        ("CW_PAGEKBN", ""),            # 空=最初の検索, 1=次ページ, 3=CSV
+        ("CW_PAGEKBN", ""),            # 空=最初の検索, 1=次ページ
         ("CW_PAGENUM", ""),
         ("CW_ANSSCNT", ""),
         ("CW_ANSECNT", ""),
@@ -103,6 +115,7 @@ def base_fields(start_year, end_year, hs_code):
 
 
 def post(fields, attempts=3):
+    """通信エラーだけ再試行する。サーバーがエラー応答を返した場合は即 ServerRejected。"""
     body = urlencode(fields).encode("ascii")
     last = None
     for i in range(attempts):
@@ -113,12 +126,16 @@ def post(fields, attempts=3):
                 headers={
                     "Content-Type": "application/x-www-form-urlencoded",
                     "User-Agent": UA,
-                    "Accept": "text/html,*/*",
+                    "Accept": "text/html,application/xhtml+xml,*/*",
+                    "Accept-Language": "ja,en;q=0.8",
+                    "Referer": "https://www.customs.go.jp/toukei/srch/index.htm",
                 },
             )
             with urlopen(req, timeout=60) as r:
                 return r.read().decode("utf-8", errors="replace")
-        except (URLError, HTTPError, OSError) as e:
+        except HTTPError as e:
+            raise ServerRejected(e.code)
+        except (URLError, OSError) as e:
             last = e
             if i < attempts - 1:
                 time.sleep(5 * (i + 1))
@@ -139,7 +156,6 @@ class PageParser(HTMLParser):
         self._cells = None
         self._cell = None
 
-    # --- form ---
     def handle_starttag(self, tag, attrs):
         t = tag.lower()
         a = {k.lower(): (v or "") for k, v in attrs}
@@ -194,17 +210,14 @@ def row_values(cells):
     val = clean_int(cells[5]) if len(cells) > 5 else None
     if qty is not None and val is not None:
         return qty, val
-    # 列構成が変わった場合の保険：暦年月より後ろの数値を前から2つ使う
     nums = [n for n in (clean_int(c) for c in cells[1:]) if n is not None]
     if len(nums) >= 2:
         return nums[0], nums[1]
     return None, None
 
 
-def fetch_rows():
-    end_year = datetime.now(JST).year
+def fetch_for_end_year(end_year):
     page = post(base_fields(START_YEAR, end_year, HS_CODE))
-
     rows = {}
     total = None
     for _ in range(20):                      # 念のための上限
@@ -213,11 +226,10 @@ def fetch_rows():
         if not p.fields:
             snippet = re.sub(r"<[^>]+>", " ", page)
             snippet = re.sub(r"\s+", " ", snippet).strip()[:200]
-            raise RuntimeError("検索結果を読み取れませんでした: %s" % snippet)
+            raise ServerRejected(200, snippet)
 
-        got = dict(p.fields)
         if total is None:
-            total = clean_int(got.get("CW_SCNT", ""))
+            total = clean_int(dict(p.fields).get("CW_SCNT", ""))
 
         before = len(rows)
         for month, cells in p.rows:
@@ -234,8 +246,38 @@ def fetch_rows():
                for k, v in p.fields]
         page = post(nxt)
 
-    out = [[m, rows[m][0], rows[m][1]] for m in sorted(rows)]
-    return out, total
+    return [[m, rows[m][0], rows[m][1]] for m in sorted(rows)], total
+
+
+def fetch_rows():
+    """今年を終了年にして取得し、だめなら去年を終了年にする。
+    今年の分がまだ1か月も公表されていないと、サーバーは 500 を返すため。
+    一時的な不調と区別できるよう、それぞれ間をおいて3回まで試す。"""
+    this_year = datetime.now(JST).year
+    problems = []
+    for end_year in (this_year, this_year - 1):
+        err = None
+        for i in range(3):
+            if i:
+                time.sleep(10 * i)
+            try:
+                rows, total = fetch_for_end_year(end_year)
+                if rows:
+                    return rows, total, end_year
+                err = "明細が0件"
+            except ServerRejected as e:
+                err = str(e).strip()
+        problems.append("終了年 %d: %s" % (end_year, err))
+    raise RuntimeError(" / ".join(problems))
+
+
+def load_old():
+    try:
+        with open(OUT_PATH, encoding="utf-8") as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return old if isinstance(old, dict) and old.get("rows") else None
 
 
 def validate(rows, total):
@@ -262,25 +304,22 @@ def write_json(doc):
 
 
 def main():
+    old = load_old()
     try:
-        rows, total = fetch_rows()
+        rows, total, used_year = fetch_rows()
         validate(rows, total)
+        if old and rows[-1][0] < old["rows"][-1][0]:
+            raise RuntimeError("前回（%s まで）より古いデータ（%s まで）しか取れませんでした"
+                               % (old["rows"][-1][0], rows[-1][0]))
     except Exception as e:
         msg = str(e)
         print("取得に失敗しました: %s" % msg, file=sys.stderr)
-        if os.path.exists(OUT_PATH):
-            try:
-                with open(OUT_PATH, encoding="utf-8") as f:
-                    old = json.load(f)
-            except Exception:
-                old = None
-            if isinstance(old, dict) and old.get("rows"):
-                old["ok"] = False
-                old["error"] = msg
-                old["fetched_at"] = now_jst()
-                write_json(old)
-                print("前回のデータを残したまま ok=false にしました。")
-                return 0
+        if old:
+            old["ok"] = False
+            old["error"] = msg
+            write_json(old)
+            print("前回のデータを残したまま ok=false にしました。")
+            return 0
         return 1
 
     doc = {
@@ -294,8 +333,8 @@ def main():
     }
     write_json(doc)
     q, v = rows[-1][1], rows[-1][2]
-    print("%d件 %s〜%s / 最新月 %s: 数量 %s個, 金額 %s千円, 単価 %.0f円/個"
-          % (len(rows), rows[0][0], rows[-1][0], rows[-1][0],
+    print("%d件 %s〜%s（終了年 %d で取得） / 最新月 %s: 数量 %s個, 金額 %s千円, 単価 %.0f円/個"
+          % (len(rows), rows[0][0], rows[-1][0], used_year, rows[-1][0],
              format(q, ","), format(v, ","), v * 1000.0 / q))
     return 0
 
