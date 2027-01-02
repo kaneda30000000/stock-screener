@@ -1,0 +1,40 @@
+name: フラッシュメモリー輸出単価（貿易統計）
+
+on:
+  schedule:
+    - cron: "17 0 * * *"      # 毎日 9:17 JST
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: memory-export
+  cancel-in-progress: false
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 貿易統計から取得
+        run: python scripts/memory_export.py
+
+      - name: リポジトリに保存
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/memory_export.json
+          git diff --staged --quiet && exit 0
+          git commit -m "フラッシュメモリー輸出単価: $(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M')"
+          for i in 1 2 3; do
+            git pull --rebase --autostash && git push && exit 0
+            sleep 10
+          done
+          exit 1
